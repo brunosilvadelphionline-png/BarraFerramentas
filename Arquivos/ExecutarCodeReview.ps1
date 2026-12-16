@@ -19,6 +19,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $InstructionsHeading = 'Instru' + [char]231 + [char]245 + 'es para teste'
 $InstructionsHeadingPrompt = 'Instrucoes para teste'
+$IntroducedHeading = 'Defeitos introduzidos pela altera' + [char]231 + [char]227 + 'o'
 $InstructionsHeadingPattern = '(?:' + [regex]::Escape($InstructionsHeading) +
     '|Instrucoes para teste|Instru\?\?es para teste)'
 
@@ -310,67 +311,80 @@ function Assert-FindingContract {
     param([string]$MarkdownPath)
 
     $markdown = Get-Content -LiteralPath $MarkdownPath -Raw -Encoding UTF8
-    $section = [regex]::Match(
-        $markdown,
-        '(?ms)^##\s+Achados tecnicos\s*\r?\n(?<findings>.*?)(?=^##\s+|\z)'
+    $categories = @(
+        @{ Heading = $IntroducedHeading; Prefix = 'ACHADO'; Empty = 'Nenhum defeito introduzido encontrado.' },
+        @{ Heading = 'Riscos herdados'; Prefix = 'HERDADO'; Empty = 'Nenhum risco herdado relacionado encontrado.' }
     )
-    if (-not $section.Success) {
-        throw 'O Codex nao retornou a secao obrigatoria "Achados tecnicos".'
-    }
-
-    $content = $section.Groups['findings'].Value.Trim()
-    $headings = [regex]::Matches($content, '(?m)^###\s+(?<label>.+?)\s*$')
-    if ($headings.Count -eq 0) {
-        if ($content -ne 'Nenhum problema tecnico encontrado.') {
-            throw 'O Codex retornou achados sem os rotulos obrigatorios ACHADO-NNN.'
-        }
-        return
-    }
-
     $seen = @{}
-    $findingBlocks = [regex]::Matches(
-        $content,
-        '(?ms)^###\s+(?<label>.+?)\s*\r?\n(?<body>.*?)(?=^###\s+|\z)'
-    )
-    foreach ($heading in $headings) {
-        $label = $heading.Groups['label'].Value.Trim()
-        if ($label -notmatch '^ACHADO-\d{3} \| [^|]+ \| .+$') {
-            throw "Rotulo de achado invalido: $label"
+    $previousIndex = -1
+    foreach ($category in $categories) {
+        $sections = [regex]::Matches($markdown,
+            '(?ms)^##[ \t]+' + [regex]::Escape($category.Heading) + '[ \t]*\r?\n(?<findings>.*?)(?=^##[ \t]+|\z)')
+        if ($sections.Count -ne 1) {
+            throw "O Codex deve retornar exatamente uma secao '$($category.Heading)'."
         }
-        if ($seen.ContainsKey($label)) {
-            throw "Rotulo de achado duplicado: $label"
+        $section = $sections[0]
+        if ($section.Index -le $previousIndex) {
+            throw 'Os riscos herdados devem aparecer depois dos defeitos introduzidos.'
         }
-        $seen[$label] = $true
-    }
-
-    foreach ($finding in $findingBlocks) {
-        $findingLabel = $finding.Groups['label'].Value.Trim()
-        $optionHeadings = [regex]::Matches(
-            $finding.Groups['body'].Value,
-            '(?m)^####\s+(?<label>.+?)\s*$'
-        )
-        if ($optionHeadings.Count -eq 1) {
-            throw "O achado '$findingLabel' possui somente uma opcao. Use 'Correcao recomendada' quando nao houver alternativas."
+        $previousIndex = $section.Index
+        if (($category.Prefix -eq 'HERDADO') -and
+            [regex]::IsMatch($markdown.Substring($section.Index + $section.Length), '(?m)^##[ \t]+')) {
+            throw 'Riscos herdados deve ser a ultima secao do relatorio.'
         }
-        if ($optionHeadings.Count -gt 1) {
-            $optionSeen = @{}
-            $recommendedCount = 0
-            foreach ($optionHeading in $optionHeadings) {
-                $optionLabel = $optionHeading.Groups['label'].Value.Trim()
-                if ($optionLabel -notmatch '^OPCAO-(?<code>[A-Z]) \| (RECOMENDADA|ALTERNATIVA) \| .+$') {
-                    throw "Rotulo de opcao invalido no achado '$findingLabel': $optionLabel"
-                }
-                $optionCode = $matches['code']
-                if ($optionSeen.ContainsKey($optionCode)) {
-                    throw "Codigo de opcao duplicado no achado '$findingLabel': OPCAO-$optionCode"
-                }
-                if ($optionLabel -match '^OPCAO-[A-Z] \| RECOMENDADA \|') {
-                    $recommendedCount++
-                }
-                $optionSeen[$optionCode] = $true
+        $content = $section.Groups['findings'].Value.Trim()
+        $headings = [regex]::Matches($content, '(?m)^###[ \t]+(?<label>[^\r\n]+)')
+        if ($headings.Count -eq 0) {
+            if ($content -ne $category.Empty) {
+                throw "Secao '$($category.Heading)' sem itens validos ou mensagem de ausencia."
             }
-            if ($recommendedCount -ne 1) {
-                throw "O achado '$findingLabel' deve possuir exatamente uma opcao marcada como RECOMENDADA."
+            continue
+        }
+        $findingBlocks = [regex]::Matches($content,
+            '(?ms)^###[ \t]+(?<label>[^\r\n]+)\r?\n(?<body>.*?)(?=^###[ \t]+|\z)')
+        if ($findingBlocks.Count -ne $headings.Count) {
+            throw "Item sem descricao na secao '$($category.Heading)'."
+        }
+        foreach ($finding in $findingBlocks) {
+            $findingLabel = $finding.Groups['label'].Value.Trim()
+            $labelMatch = [regex]::Match($findingLabel,
+                '^(?<id>' + $category.Prefix + '-\d{3}) \| [^|]+ \| .+$')
+            if (-not $labelMatch.Success) {
+                throw "Rotulo invalido na secao '$($category.Heading)': $findingLabel"
+            }
+            $id = $labelMatch.Groups['id'].Value
+            if ($seen.ContainsKey($id)) { throw "Identificador de achado duplicado: $id" }
+            $seen[$id] = $true
+            $body = $finding.Groups['body'].Value
+            $evidenceBody = [regex]::Split($body, '(?m)^####[ \t]+')[0]
+            foreach ($field in @('Antes', 'Depois', 'Prova', 'Impacto')) {
+                if (-not [regex]::IsMatch($evidenceBody,
+                    '(?m)^[ \t]*(?:\*\*)?' + $field + ':(?:\*\*)?[ \t]+[^\s*][^\r\n]*')) {
+                    throw "O item '$findingLabel' deve informar '$field`: texto' com evidencia concreta."
+                }
+            }
+            $optionHeadings = [regex]::Matches($body, '(?m)^####[ \t]+(?<label>[^\r\n]+)')
+            if ($optionHeadings.Count -eq 1) {
+                throw "O item '$findingLabel' possui somente uma opcao. Use 'Correcao recomendada' quando nao houver alternativas."
+            }
+            if ($optionHeadings.Count -gt 1) {
+                $optionSeen = @{}
+                $recommendedCount = 0
+                foreach ($optionHeading in $optionHeadings) {
+                    $optionLabel = $optionHeading.Groups['label'].Value.Trim()
+                    if ($optionLabel -notmatch '^OPCAO-(?<code>[A-Z]) \| (RECOMENDADA|ALTERNATIVA) \| .+$') {
+                        throw "Rotulo de opcao invalido no item '$findingLabel': $optionLabel"
+                    }
+                    $optionCode = $matches['code']
+                    if ($optionSeen.ContainsKey($optionCode)) {
+                        throw "Codigo de opcao duplicado no item '$findingLabel': OPCAO-$optionCode"
+                    }
+                    $optionSeen[$optionCode] = $true
+                    if ($optionLabel -match '^OPCAO-[A-Z] \| RECOMENDADA \|') { $recommendedCount++ }
+                }
+                if ($recommendedCount -ne 1) {
+                    throw "O item '$findingLabel' deve possuir exatamente uma opcao marcada como RECOMENDADA."
+                }
             }
         }
     }
@@ -676,7 +690,7 @@ function Invoke-CodexRun {
         # ErrorActionPreference=Stop interromperia o script antes de salvar o log.
         $ErrorActionPreference = 'Continue'
         $codexMessages = @(
-            Get-Content -LiteralPath $tmpPrompt -Raw |
+            Get-Content -LiteralPath $tmpPrompt -Raw -Encoding UTF8 |
                 & codex exec --cd $RepoRoot --model $Model --sandbox $Sandbox -c 'approval_policy="never"' --color never --ephemeral -o $OutputPath - 2>&1
         )
         $codexExitCode = $LASTEXITCODE
@@ -710,7 +724,10 @@ function Assert-CodexRun {
     throw "codex exec falhou com codigo $($Run.ExitCode).`r`n`r`nDetalhes:`r`n$details`r`n`r`nLog: $LogOutputPath"
 }
 
+$previousOutputEncoding = $global:OutputEncoding
 try {
+    # Windows PowerShell exige UTF-8 global antes de iniciar o pipe nativo.
+    $global:OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
         throw 'O diretorio do projeto para o code review nao foi informado.'
     }
@@ -790,7 +807,7 @@ try {
         }
 
         $resolvePrompt = @"
-Resolva exclusivamente os achados tecnicos e diagnosticos do compilador selecionados abaixo no repositorio atual.
+Resolva exclusivamente os defeitos introduzidos, riscos herdados e diagnosticos do compilador selecionados abaixo no repositorio atual.
 
 Regras obrigatorias:
 - Esta execucao especifica foi iniciada pelo usuario pelo resolvedor automatico do Gerador de executavel para teste.
@@ -799,8 +816,9 @@ Regras obrigatorias:
 - Altere os arquivos localmente para corrigir somente os achados selecionados.
 - Para achado sem alternativas, aplique a correcao recomendada descrita no code review original.
 - Quando um achado possuir a linha OPCAO ESCOLHIDA, implemente exatamente essa opcao e nao aplique as demais alternativas do mesmo achado.
-- Cada linha OPCAO ESCOLHIDA pertence ao rotulo ACHADO imediatamente anterior e representa uma diretriz, nao um achado separado.
+- Cada linha OPCAO ESCOLHIDA pertence ao rotulo ACHADO- ou HERDADO- imediatamente anterior e representa uma diretriz, nao um achado separado.
 - Se um achado com alternativas nao possuir uma OPCAO ESCOLHIDA valida, nao o altere e registre a pendencia.
+- Cada linha iniciada por HERDADO- e um risco preexistente cuja correcao foi explicitamente selecionada. Nao o atribua a alteracao original nem corrija outros riscos nao selecionados.
 - Cada linha iniciada por COMPILADOR- representa um hint ou warning real selecionado individualmente pelo desenvolvedor e deve ser corrigido.
 - Nao crie commit, nao envie alteracoes e nao altere achados que nao foram selecionados.
 - Preserve o comportamento existente fora do escopo das correcoes.
@@ -811,7 +829,7 @@ Regras obrigatorias:
 Formato obrigatorio do resumo final:
 # Resolucao com Codex - $TaskCode
 ## Achados resolvidos
-Para cada linha iniciada por ACHADO- ou COMPILADOR-, use como titulo de nivel 3 exatamente o mesmo rotulo selecionado.
+Para cada linha iniciada por ACHADO-, HERDADO- ou COMPILADOR-, use como titulo de nivel 3 exatamente o mesmo rotulo selecionado.
 Nao crie titulo para linhas OPCAO ESCOLHIDA.
 ## Alteracoes realizadas
 ## Validacoes executadas
@@ -892,8 +910,8 @@ $originalReview
 ## Resumo executivo
 Nenhuma alteracao de codigo foi encontrada nos commits da branch apos master, no staging ou no working tree do Git.
 
-## Achados tecnicos
-Nenhum problema tecnico encontrado.
+## $IntroducedHeading
+Nenhum defeito introduzido encontrado.
 
 ## Hints e warnings do compilador
 Nenhum arquivo Delphi alterado no escopo do code review.
@@ -915,6 +933,9 @@ Nenhuma instrucao adicional.
 ## Plano de testes para QA
 - Confirmar a abertura do executavel e validar o fluxo principal informado na tarefa.
 - Conferir se a versao disponibilizada corresponde a tarefa solicitada.
+
+## Riscos herdados
+Nenhum risco herdado relacionado encontrado.
 "@
         Write-InstructionsFile -MarkdownPath $OutputPath
         Write-PlanFile -MarkdownPath $OutputPath
@@ -960,8 +981,8 @@ Escopo obrigatorio:
 - Esta execucao e exclusivamente de analise em modo somente leitura; nao alterar, criar ou excluir arquivos.
 - Esta execucao e automatica e nao possui interacao com o usuario durante a revisao.
 - Nao interromper a revisao para entrevistar o usuario e nao retornar perguntas fora do relatorio obrigatorio.
-- Quando faltar uma definicao funcional ou surgir uma duvida que dependa do usuario, registrar a duvida como ACHADO-NNN, explicar o risco e apresentar as respostas possiveis como opcoes mutuamente exclusivas.
-- Nesses casos, marcar como RECOMENDADA a opcao mais conservadora e compativel com o comportamento existente; a escolha definitiva sera feita pelo usuario somente no fluxo posterior Resolver com Codex.
+- Uma duvida funcional, hipotese ou falta de teste, isoladamente, nao constitui defeito. Somente apresentar alternativas quando houver um problema demonstrado e classificado pelas regras abaixo; nao inventar requisitos ausentes.
+- Quando um problema demonstrado depender de decisao funcional, marcar como RECOMENDADA a opcao mais conservadora e compativel com o comportamento existente; o usuario decidira no fluxo Resolver com Codex.
 - Descobrir o escopo executando Git no proprio repositorio, que ja esta definido como diretorio de trabalho.
 - Calcular o ponto de divergencia com `git merge-base master HEAD` e analisar os commits da branch com `git diff --no-ext-diff <merge-base>..HEAD`.
 - Considerar somente as alteracoes que estao do lado da branch atual depois da divergencia; nao incluir commits exclusivos de master.
@@ -970,15 +991,20 @@ Escopo obrigatorio:
 - Considerar somente arquivos com extensao .pas, .dfm, .dpr, .inc, .sql, .cs, .js, .py, .json, .ini ou .txt.
 - Ignorar arquivos nao versionados/nao rastreados, identificados como `??` no `git status --short` ou como `Not Versioned Files` no TortoiseGit.
 - Consultar os diffs por arquivo quando isso ajudar a controlar o volume da analise.
-- Outros arquivos versionados podem ser consultados apenas como contexto, mas nao devem gerar achados fora do escopo alterado.
+- Consultar outros arquivos versionados somente para comprovar chamadas, contratos e dependencias do diff. Nao realizar auditoria geral nem incluir problemas preexistentes sem relacao demonstrada com o fluxo alterado.
+- Antes de registrar qualquer item, comparar a versao anterior correspondente ao diff com a versao atual, usando Git para ler o codigo anterior; nao deduzir a origem somente pelo arquivo ou numero de linha atual. Para a alteracao acumulada da tarefa, conferir tambem o merge-base.
+- Defeito introduzido: o diff cria ou modifica a logica defeituosa, remove uma protecao ou passa a usar uma funcao existente em desacordo com seu contrato comprovado. Demonstrar qual trecho alterado causou o defeito e um cenario concreto antes/depois. Nao atribuir erro novo a mera reutilizacao de uma funcao ja defeituosa.
+- Risco herdado: o defeito ja consta do codigo anterior e o fluxo alterado reutiliza ou passa a alcancar essa logica. Mostrar a prova da preexistencia, o ponto do diff que a utiliza e o impacto concreto no novo fluxo. Mesmo quando a manifestacao ocorre pela primeira vez nesse fluxo, manter a classificacao HERDADO se a causa defeituosa ja existia.
+- Omitir problemas preexistentes sem relacao com o diff e suspeitas sem evidencia suficiente. Nao transformar preferencia de refatoracao, cobertura de testes ausente ou duvida funcional em bug comprovado. Nao duplicar o mesmo defeito nas duas categorias.
+- Em cada item, informar em paragrafos separados os campos exatos Antes:, Depois:, Prova: e Impacto:, todos com conteudo na mesma linha do campo. Antes deve mostrar o comportamento/codigo anterior; Depois, o atual; Prova deve citar arquivo, rotina, linhas e referencia Git anteriores, o trecho alterado e a cadeia causal; Impacto deve descrever condicoes e consequencia demonstraveis. Distinguir evidencia estatica de teste realmente executado.
 - Priorizar bugs, regressoes, problemas Delphi/VCL, vazamento de recurso, SQL inseguro, erros em eventos/forms .dfm, compatibilidade e falta de teste.
 - Apresentar os diagnosticos reais do compilador Delphi fornecidos ao final deste prompt somente na secao Hints e warnings do compilador.
 - Nao transformar hints ou warnings do compilador em ACHADO-NNN; eles possuem selecao e resolucao independentes no gerador.
 - Preservar nessa secao todos os diagnosticos e avisos de falha da compilacao fornecidos, sem omitir itens.
 - Nao alterar arquivos em nenhuma circunstancia durante o code review.
 - Retornar achados com severidade, arquivo e motivo. Se nao houver problemas, dizer isso claramente.
-- Para cada problema real, criar um titulo de nivel 3 no formato exato: `### ACHADO-NNN | SEVERIDADE | Rotulo curto e unico`.
-- Numerar os rotulos sequencialmente a partir de ACHADO-001 e nao reutilizar rotulos.
+- Na secao de defeitos introduzidos, usar `### ACHADO-NNN | SEVERIDADE | Rotulo curto e unico`. Na secao Riscos herdados, usar `### HERDADO-NNN | SEVERIDADE | Rotulo curto e unico`. Nunca misturar os prefixos entre secoes.
+- Numerar cada categoria separadamente a partir de ACHADO-001 e HERDADO-001, sem reutilizar identificadores.
 - O titulo de nivel 3 sera usado literalmente no HTML e na selecao do desenvolvedor; nao usar Markdown adicional dentro do rotulo.
 - Abaixo de cada rotulo, informar arquivo/local, problema e impacto.
 - Quando existir uma unica forma segura de corrigir, informar `Correcao recomendada:` e descrever somente essa correcao, sem criar subtitulos de opcao.
@@ -986,7 +1012,7 @@ Escopo obrigatorio:
 - Nesse caso, criar um subtitulo de nivel 4 para cada alternativa no formato exato `#### OPCAO-A | RECOMENDADA | Rotulo curto e unico` ou `#### OPCAO-B | ALTERNATIVA | Rotulo curto e unico`, seguindo a ordem alfabetica.
 - Em cada opcao, explicar objetivamente o que sera alterado, o comportamento resultante e o principal impacto ou risco da escolha.
 - Todo achado com alternativas deve possuir pelo menos duas opcoes e exatamente uma delas deve ser marcada como RECOMENDADA.
-- Se nao houver problema tecnico, escrever apenas `Nenhum problema tecnico encontrado.` na secao de achados e nao criar titulo de nivel 3.
+- Se uma categoria estiver vazia, escrever somente `Nenhum defeito introduzido encontrado.` ou `Nenhum risco herdado relacionado encontrado.`, respectivamente, sem criar titulo de nivel 3. No resumo executivo, contar defeitos introduzidos e riscos herdados separadamente.
 - Mapear areas e rotinas de negocio impactadas e explicar o que muda daqui para frente.
 - Trazer exemplos concretos de antes/depois.
 - Antes do plano, criar uma secao separada somente para novidades que o tester precisa localizar ou habilitar antes de executar o teste.
@@ -1003,16 +1029,17 @@ Escopo obrigatorio:
 Formato obrigatorio, mantendo exatamente estes titulos de nivel 2:
 # Code review - $TaskCode
 ## Resumo executivo
-## Achados tecnicos
+## $IntroducedHeading
 ## Hints e warnings do compilador
 ## Areas impactadas
 ## Comportamento daqui para frente
 ## Exemplos antes/depois
 ## $InstructionsHeadingPrompt
 ## Plano de testes para QA
+## Riscos herdados
 
-Os dois ultimos topicos devem ser, nesta ordem, $InstructionsHeadingPrompt e Plano de testes para QA.
-O ultimo topico deve continuar contendo apenas passos operacionais curtos e objetivos, incluindo toda a preparacao e validacao necessarias.
+Riscos herdados deve ser a ultima secao do relatorio, depois do plano de testes. A secao $InstructionsHeadingPrompt deve permanecer imediatamente antes do Plano de testes para QA.
+O Plano de testes para QA deve conter apenas passos operacionais curtos e objetivos, incluindo toda a preparacao e validacao necessarias. Riscos herdados deve manter o mesmo detalhamento de prova, impacto e alternativas dos defeitos introduzidos, com selecao independente para correcao.
 
 Tarefa: $TaskCode
 
@@ -1076,4 +1103,6 @@ $compilerDiagnostics
         Write-ReviewFile "# Code review - $TaskCode`r`n`r`nErro ao executar code review: $($_.Exception.Message)"
     }
     exit 1
+} finally {
+    $global:OutputEncoding = $previousOutputEncoding
 }
